@@ -1,0 +1,410 @@
+---
+title: "Advice generation"
+author: Christian Treffenstädt
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+## Introduction
+
+In the present study, we want to investigate potential effects of unreasonable advice on
+judges' advice utilization in the judge-advisor system (JAS). Specifically, we will 
+compare a group of judges receiving advice from a natural data set - which includes 
+unreasonable advice - to a group of judges who receive advice from a sanitized advice
+data set.
+
+As our natural data set, we use individual estimates from a preceding study (conducted 
+by Jacob Rittich as Study 3 of his dissertation). The task used for that online study 
+were calorie estimates.
+
+To generate a sanitized data set, we are searching for a way to identify unreasonable 
+advice based on the available empirical data. An obvious solution seems to be the 
+application of a classic procedure to identify outliers in the distribution of estimates
+for each calorie task in the data set. However, common rules for outlier identification 
+(based on the interquartile range or the standard deviation) might not apply to the 
+estimates recorded in the natural advice data set.
+
+```{r load packages and source data, echo=FALSE, warning=FALSE, message=FALSE}
+
+library(tidyverse)
+library(here)
+library(gridExtra)
+library(kableExtra)
+
+raw_data <- read_csv(here("calories_meals.csv"))
+
+```
+
+```{r create tidy data set, echo=FALSE}
+
+raw_data %>%
+    build_longer_spec(
+        cols = matches("^X"), 
+        names_to = "advisor",
+        names_pattern = "^X(\\d\\d?\\d?)",
+        values_to = "estimate"
+    ) -> spec_1
+
+raw_data %>% 
+  pivot_longer_spec(
+    spec_1
+  ) %>%
+  
+  {.} -> data_long
+
+rm(spec_1)
+
+```
+
+## Natural Estimate Distributions
+
+As we can see in the following plots, the estimate distributions for the tasks in the
+source data set are non-normally distributed. The natural zero point in the estimate 
+range leads to a high degree of skewness in the observed distributions. As as a result, 
+the 1,5*IQR rule only selects outliers on the right side of the distribution 
+(see the boxplots below). However, very small estimates (e.g., estimates of less than 10
+calories) should also be considered unreasonable in many of the observed cases.
+
+
+```{r plot distributions, echo=FALSE, fig.height=3}
+for (task in unique(data_long$stimulus)) {
+    
+    data_long %>%
+
+        filter(stimulus == task, !is.na(estimate)) %>%
+
+        {ggplot(., aes(x=estimate)) +
+
+        geom_histogram(aes(y=..density..), colour="black", fill="white", bins=30) +
+        geom_density(alpha=.2, fill="#FF6666") +
+        geom_vline(aes(xintercept=true_value), color="red", linetype="dashed", size=1) +
+        ggtitle(unique(.$label))} %>% 
+        
+        {.} -> density_plot
+    
+    data_long %>%
+
+        filter(stimulus == task, !is.na(estimate)) %>%
+
+        {ggplot(., aes(y=estimate)) +
+
+        geom_boxplot(outlier.colour="red", width=0.5) +
+            
+        xlim(-1,1) +
+                
+        xlab(" ") +
+            
+        theme(
+            # axis.title.x = element_blank(), # Hide X-axis label if needed
+            axis.text.x = element_blank(), 
+            axis.ticks.x = element_blank()
+            ) +
+            
+        ggtitle("")} %>% 
+        
+        {.} -> boxplot
+    
+    grid.arrange(density_plot, boxplot, nrow=1, widths = c(6, 3))
+    
+}
+```
+
+## Normalizing Estimates via Log-Transformation
+
+To achieve a better identification of unreasonable estimates, we must consider the 
+characteristics of the ratio scale underlying the estimates. Let's consider the 
+following two examples:
+
+1. A meal has a true calorie count of 100, and we estimate 150.
+2. A meal has a true calorie count of 1000, and we estimate 1050.
+
+In both cases, we overestimate the true value by 50 calories. However, the error in 
+example 1 seems much higher than the error in example 2. The reason is that we evaluate
+the error in terms of it's ratio to the true value, which is common for ratio scales.
+The ratio in example 1 is 1:1.5 and in example 2 it is 1:1.05, or in other words, the
+percentage error in example 1 is 50%, and in example 2 it is only 5%. To see comparable
+errors in terms of their ratio, we would have to estimate 1500 calories in example 2.
+
+The same principle applies when comparing underestimation and overestimation on a ratio
+scale. Take the following two examples:
+
+1. A meal has a true calorie count of 100, and we estimate 10.
+2. A meal has a true calorie count of 100, and we estimate 190.
+
+In both cases, the absolute error is 90 calories. However, the ratio of the error in
+example 1 is 1:0.1 (put differently, it is  10:1), while the ratio in example 2 is 
+1:1.9. In terms of ratio, the error in Example 1 is much more significant than the error
+in example 2. 
+
+Both sets of examples imply an underlying multiplicative error model, in which errors
+and true values are not independent from each other. This is common for natural ratio
+scales. We can test whether higher errors go along with higher true values for our 
+calorie tasks by correlating errors and true values in our dataset:
+
+```{r correlate errors, echo=FALSE}
+
+data_long %>% 
+    
+    filter(!is.na(estimate)) %>% 
+    
+    mutate(
+        ae = abs(true_value-estimate)
+    ) %>% 
+    
+    group_by(stimulus) %>% 
+    
+    summarize(
+        mae = mean(ae),
+        true_value = unique(true_value)
+    ) %>% 
+    
+    {cor.test(.$mae, .$true_value)}
+    
+
+```
+
+As we can see, there is a substantial positive correlation. In addition, the 
+characteristics of the distributions we plotted before (skewed, thick-tailed) are also
+indicating an underlying multiplicative error. To account for this when identifying 
+unreasonable estimates, we can perform a log transformation. This will normalize our
+data and allow us to identify unreasonably low estimates in our data set:
+
+
+```{r plot log-transformed distributions, echo=FALSE, fig.height=3}
+
+# The following ifelse() statement will allow us to remove all occurrences of 0 from the
+# data before the log transformation, as 0 can not be transformed with log(). We also
+# transform the true values to allow for plotting the transformed true value.
+
+data_long %>% mutate(
+        log_estimate = ifelse(estimate %in% c(0, NA), NA, log(estimate)),
+        log_true_value = log(true_value)
+    ) %>%
+    
+    {.} -> data_long
+    
+outliers = c()  # Safe outliers for future use
+
+for (task in unique(data_long$stimulus)) {
+    
+    data_long %>%
+
+        filter(stimulus == task, !is.na(log_estimate)) %>%
+
+        {ggplot(., aes(x=log_estimate)) +
+
+        geom_histogram(aes(y=..density..), colour="black", fill="white", bins=30) +
+        geom_density(alpha=.2, fill="#FF6666") +
+        geom_vline(aes(xintercept=log_true_value), color="red", linetype="dashed", size=1) +
+        ggtitle(unique(.$label))} %>% 
+        
+        {.} -> density_plot
+    
+    data_long %>%
+
+        filter(stimulus == task, !is.na(log_estimate)) %>%
+
+        {ggplot(., aes(y=log_estimate)) +
+
+        geom_boxplot(outlier.colour="red", width=0.5) +
+            
+        xlim(-1,1) +
+                
+        xlab(" ") +
+            
+        theme(
+            # axis.title.x = element_blank(), # Hide X-axis label if needed
+            axis.text.x = element_blank(), 
+            axis.ticks.x = element_blank()
+            ) +
+            
+        ggtitle("")} %>% 
+        
+        {.} -> boxplot
+    
+    grid.arrange(density_plot, boxplot, nrow=1, widths = c(6, 3))
+    
+    # After plotting we create a dichotomous variable to indicate whether an estimate
+    # is an outlier. The resulting data is saved to a variable in the outer scope 
+    # (outliers).
+    
+    data_long %>%
+
+        filter(stimulus == task) %>% 
+
+        mutate(
+            is_outlier = ifelse(estimate == 0, TRUE, log_estimate %in% boxplot.stats(log_estimate)$out)
+        ) %>%
+        
+        {outliers <<- c(outliers, .$is_outlier)}  # <<- can be used to access outer scopes
+}
+
+data_long$is_outlier <- outliers # Add our outlier variable to our data set
+
+rm(outliers, task)
+
+```
+
+As we can see, we can now identify outliers both on the right and on the left side of
+our distribution, using the 1.5*IQR rule as applied in the boxplots. We can inspect 
+the untransformed outlier values in an overall plot:
+
+
+```{r plot outliers, echo=FALSE, warning=FALSE}
+
+data_long %>%
+    filter(is_outlier == TRUE, !is.na(estimate)) %>%
+
+    {ggplot(., aes(x=estimate)) +
+
+    geom_histogram(aes(y=..density..), colour="black", fill="white", bins=30) +
+    geom_density(alpha=.2, fill="#FF6666") +
+    xlim(0, 100) +
+    ylim(0, 0.15) +
+    ggtitle("Outlier Plot")} %>%
+
+    {.} -> density_plot_1
+
+data_long %>%
+    filter(is_outlier == TRUE, !is.na(estimate)) %>%
+
+    {ggplot(., aes(x=estimate)) +
+
+    geom_histogram(aes(y=..density..), colour="black", fill="white", bins=30) +
+    geom_density(alpha=.2, fill="#FF6666") +
+    xlim(900, 3000) +
+    ylim(0, 0.15) +
+
+    theme(axis.title.y = element_blank()) +
+
+    ggtitle(" ")} %>%
+
+    {.} -> density_plot_2
+
+grid.arrange(density_plot_1, density_plot_2, nrow=1, widths = c(6, 6))
+
+```
+
+```{r tabular outlier overview, echo=FALSE}
+
+data_long %>%
+    
+    group_by(label) %>% 
+    
+    mutate(
+        median_est = median(estimate, na.rm=T)
+    ) %>%
+    
+    {.} -> data_long
+
+data_long %>%
+    
+    filter(is_outlier == TRUE, !is.na(estimate)) %>% 
+    
+    group_by(label) %>% 
+    
+    summarize(
+        true_value = unique(true_value),
+        median_est = unique(median_est),
+        outliers = data.frame(t(estimate))
+    ) %>% 
+    
+    unnest(cols = c(outliers)) %>%
+    
+    mutate(
+        across(everything(), ~replace_na(.x, ""))
+    ) %>% 
+    
+    kbl(align="c")  %>%
+    
+    kable_styling(bootstrap_options = c("striped", "condensed"))
+```
+
+In summary, the identified outliers seem reasonable compared to the median estimate for
+each task. The percentage of outliers in the dataset is shown below:
+
+```{r compute outlier ratio, echo=FALSE}
+
+data_long %>% 
+    filter(is_outlier == TRUE, !is.na(estimate)) %>% 
+    
+    {.} -> temp
+
+
+data_long %>% 
+    filter(!is.na(estimate)) %>% 
+    
+    {.} -> temp_2
+
+(nrow(temp) / nrow(temp_2)) * 100
+
+rm(temp, temp_2)
+
+```
+
+Subsequently, a new sanitized data set can be created by removing 8.637% outliers and 
+exporting the remaining estimates.
+
+```{r export sanitized data set, echo=FALSE}
+data_long %>%
+    filter(is_outlier == FALSE, !is.na(estimate)) %>% 
+    select(stimulus, label, true_value, estimate) %>%
+    group_by(stimulus) %>%
+    summarize(
+      label = unique(label),
+      true_value = unique(true_value),
+      estimates = data.frame(t(estimate))
+    ) %>%
+    unnest(cols = c(estimates)) %>%
+  
+  {.} -> advice
+
+advice %>%
+    mutate_all(as.character) %>%
+    replace(is.na(.), "") %>%
+    write_csv(., here("calories_meals_sanitized.csv"))
+
+
+```
+
+## Determination of Optimal Number of Advisors
+
+As determined above, the natural data set includes 8.637% of outlier estimates. We can 
+determine the probabilities of receiving outlier advice for different numbers of 
+advisors
+
+```{r compute probabilities}
+
+# 3 Advisors
+
+0.08^3 # Probability to receive unreasonable advice in an aggregate of three
+       # (all advice needs to be unreasonable to make the aggregate unreasonable)
+
+1-0.92^3 # Probability to receive unreasonable advice with three single pieces of advice
+         # (1 minus the probability to receive only reasonable advice)
+
+# 4 Advisors
+
+formatC(0.08^4, digits = 8, format = "f") 
+
+1-0.92^4
+
+# 5 Advisors
+
+formatC(0.08^5, digits = 8, format = "f")
+
+1-0.92^5
+
+```
+
+## Sources
+
+https://math.stackexchange.com/questions/2994057/whats-the-meaning-of-multiplicative-errors-and-additive-errors
+
+https://statmodeling.stat.columbia.edu/2019/08/21/you-should-usually-log-transform-your-positive-data/
+
+https://towardsdatascience.com/journey-to-tempered-stable-distribution-part-1-fat-tailed-distribution-958d28bc20c
+
+
+
